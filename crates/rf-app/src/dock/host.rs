@@ -1948,6 +1948,14 @@ fn cursor_px() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
+/// Whether the pointer `(x, y)` (in screen px) is at this monitor's dock edge or over its dock band.
+fn autohide_pointer(edge: DockEdge, rect: rf_win::dock::layout::Rect, band: i32, x: i32, y: i32) -> (bool, bool) {
+    let r = layout::edge_axes(rect, edge);
+    let (x, y) = if edge == DockEdge::Right { (y, x) } else { (x, y) };
+    let in_mon = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    (in_mon && y >= r.bottom - 2, in_mon && y >= r.bottom - band - 16)
+}
+
 /// One look at the pointer for auto-hide (see [`autohide_decision`]). False when the watch is to stop.
 fn autohide_step(cx: &mut App) -> bool {
     let Some(host) = cx.try_global::<Host>() else { return false };
@@ -1976,11 +1984,8 @@ fn autohide_step(cx: &mut App) -> bool {
     let Some(h) = host_mut(cx) else { return false };
     for (id, r, band, covered) in looks {
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
-        let edge = h.prefs.position;
-        let r = layout::edge_axes(r, edge);
-        let (x, y) = if edge == DockEdge::Right { (y, x) } else { (x, y) };
-        let in_x = x >= r.left && x < r.right;
-        let (at_edge, near, kept) = (in_x && y >= r.bottom - 2, in_x && y >= r.bottom - band - 16, busy && id == active);
+        let (at_edge, near) = autohide_pointer(h.prefs.position, r, band, x, y);
+        let kept = busy && id == active;
         if !d.tucked && (near || kept) {
             d.inside_at = Some(now);
         }
@@ -2913,6 +2918,23 @@ mod tests {
         assert!(p.reserves());
         p.autohide = true;
         assert!(!p.reserves());
+    }
+
+    #[test]
+    fn autohide_pointer_ignores_monitors_beyond_the_dock_edge() {
+        use super::autohide_pointer;
+        use rf_win::dock::layout::{DockEdge, Rect};
+
+        let top_mon = Rect::new(0, -1080, 1920, 0);
+        assert_eq!(autohide_pointer(DockEdge::Bottom, top_mon, 80, 500, -1), (true, true));
+        assert_eq!(autohide_pointer(DockEdge::Bottom, top_mon, 80, 500, -40), (false, true));
+        assert_eq!(autohide_pointer(DockEdge::Bottom, top_mon, 80, 500, 0), (false, false));
+        assert_eq!(autohide_pointer(DockEdge::Bottom, top_mon, 80, 500, 400), (false, false));
+
+        let left_mon = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(autohide_pointer(DockEdge::Right, left_mon, 80, 1919, 500), (true, true));
+        assert_eq!(autohide_pointer(DockEdge::Right, left_mon, 80, 1920, 500), (false, false));
+        assert_eq!(autohide_pointer(DockEdge::Right, left_mon, 80, 2400, 500), (false, false));
     }
 
     #[test]
