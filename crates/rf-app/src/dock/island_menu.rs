@@ -462,7 +462,17 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     let ime = req.ime.clone();
     let _ = handle.update(cx, |v, _, cx| v.on_open(items, ime, req.glass.clone(), cx));
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
-    let rect = if host::vertical(cx) { let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y); place::beside_icon(y, glass_top, (w, h), scale, k, work) } else { place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work) };
+    // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
+    // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
+    let at_pointer = (req.spot == Spot::Glass && !host::vertical(cx)).then(geo::cursor).flatten();
+    let rect = if let Some(c) = at_pointer {
+        place::at_pointer(c, (w, h), scale, work)
+    } else if host::vertical(cx) {
+        let y = geo::cursor().map_or(req.anchor_x.round() as i32, |(_, y)| y);
+        place::beside_icon(y, glass_top, (w, h), scale, k, work)
+    } else {
+        place::above_icon(req.anchor_x.round() as i32, glass_top, (w, h), scale, k, work)
+    };
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
@@ -488,6 +498,10 @@ fn open_now(req: MenuRequest, cx: &mut App) {
 fn watch_once(serial: u64, cx: &mut App) -> bool {
     let Some(h) = cx.try_global::<MenuHost>() else { return false };
     let (Some(made), true) = (h.made.as_ref(), h.open && h.serial == serial) else { return false };
+    if crate::snip::active(cx) {
+        cx.global_mut::<MenuHost>().mouse_was_down = geo::any_button_down();
+        return true;
+    }
     let hwnd = made.hwnd;
     let (rect, opened_at, been_front, was_down, then, mon, kind) = (h.rect, h.opened_at, h.been_front, h.mouse_was_down, h.basis, h.mon, h.kind);
     if host::is_fullscreen(cx) {
@@ -506,6 +520,10 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         let h = cx.global_mut::<MenuHost>();
         h.been_front |= front;
         h.mouse_was_down = down;
+    }
+    // (a screenshot is being taken: the menu stays to be in the picture, as the dock's panels do; see `panel::watch_once`)
+    if fg != 0 && fg != hwnd && rf_win::dock::fullscreen::is_capture_overlay(fg) {
+        return true;
     }
     if outside {
         close(CloseCause::ClickOutside, cx);

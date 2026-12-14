@@ -32,6 +32,9 @@ pub const LAUNCH_ARG: &str = "--quick-search";
 
 const WIDTH: f32 = 680.;
 const ROW_H: f32 = 46.;
+/// How tall the list grows at most before it scrolls, in rows: what the default numbers of results need (4 apps, 7 files,
+/// 3 bookmarks and the web row: 15 rows, and about two more for the section titles), so only a raised number of files scrolls.
+const LIST_ROWS: f32 = 17.;
 /// What a match on an app's program file name is worth less than the same match on its display name.
 const FILE_NAME_MATCH: i32 = 60;
 /// A run command's rank: under an app whose own name is exactly the query (1000), above every other app.
@@ -666,14 +669,36 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     if let Some(i) = n.find(q) {
         return Some(400 - (i as i32).min(100) + short / 2);
     }
-    if !initials {
-        return None;
+    if initials {
+        // initials: each query letter starts a word, in order
+        let starts: Vec<char> = n.char_indices().filter(|(i, _)| is_start(*i)).map(|(_, c)| c).collect();
+        let mut it = starts.iter();
+        if q.chars().all(|qc| it.any(|&c| c == qc)) && q.chars().count() >= 2 {
+            return Some(300 + short / 2);
+        }
     }
-    // initials: each query letter starts a word, in order
-    let starts: Vec<char> = n.char_indices().filter(|(i, _)| is_start(*i)).map(|(_, c)| c).collect();
-    let mut it = starts.iter();
-    if q.chars().all(|qc| it.any(|&c| c == qc)) && q.chars().count() >= 2 {
-        return Some(300 + short / 2);
+    // A query typed with spaces still finds a name written as one word. Issue 2395.
+    // The spaces go out of the query and the name loses its separators. The match
+    // must start where a word of the name starts so it stays below every older match.
+    if q.chars().any(char::is_whitespace) {
+        let want: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
+        if want.len() >= 2 {
+            let mut flat: Vec<char> = Vec::new();
+            let mut word_start: Vec<bool> = Vec::new();
+            let mut after_separator = true;
+            for c in n.chars() {
+                if c.is_alphanumeric() {
+                    flat.push(c);
+                    word_start.push(after_separator);
+                    after_separator = false;
+                } else {
+                    after_separator = true;
+                }
+            }
+            if flat.windows(want.len()).enumerate().any(|(i, w)| word_start[i] && w == want.as_slice()) {
+                return Some(200 + short / 2);
+            }
+        }
     }
     None
 }
@@ -752,6 +777,7 @@ pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
         WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
+        WebSearch::Brave => format!("https://search.brave.com/search?q={enc}"),
         WebSearch::Yandex => format!("https://yandex.com/search/?text={enc}"),
     }
 }
@@ -761,6 +787,7 @@ pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
         WebSearch::Google => "Google",
         WebSearch::Bing => "Bing",
         WebSearch::DuckDuckGo => "DuckDuckGo",
+        WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
     }
 }
@@ -1491,7 +1518,7 @@ impl QuickSearch {
                 let name = file_name(path);
                 let e = rf_core::Entry::new(&name, if *dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
                 let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.images.update(cx, |c, cx| c.icon(&parent, &e, cx))
+                self.images.update(cx, |c, cx| c.icon_sized(&parent, &e, crate::image_cache::ICON_PX, cx))
             }
             _ => None,
         };
@@ -1657,7 +1684,9 @@ impl Render for QuickSearch {
         let max_h = self.max_h;
         // what is left for the list under the search box, the notes and the key hints
         let notes = if self.index_building || self.index_off { 26. } else { 0. };
-        let list_max = (max_h - 61. - 31. - notes).max(ROW_H * 2.);
+        // (at most LIST_ROWS rows tall, then it scrolls: with the number of files raised to 60 the window grew to most of the
+        // screen's height, issue 2287)
+        let list_max = (max_h - 61. - 31. - notes).min(ROW_H * LIST_ROWS).max(ROW_H * 2.);
         if std::mem::take(&mut self.reveal) {
             self.scroll.scroll_to_item(selected_child);
         }
@@ -1717,8 +1746,11 @@ impl Render for QuickSearch {
                                 .gap_3()
                                 .items_center()
                                 .relative()
-                                // the New Year's frost (seasonal.rs)
-                                .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(12., p.dark)))
+                                // the New Year's frost (seasonal.rs), rounded like the window's top (8 px on Windows 11, none on 10)
+                                .when(crate::seasonal::on(cx), |d| {
+                                    let corner = if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
+                                    d.child(crate::seasonal::frost_corners(corner, 0., p.dark))
+                                })
                                 .child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary))
                                 .child(div().flex_1().text_lg().child(crate::text_menu::input(&self.input).appearance(false))),
                         )
@@ -1836,6 +1868,14 @@ mod tests {
         assert!(whole > start && start > word && word > inside && inside > initials, "{whole} {start} {word} {inside} {initials}");
         assert_eq!(score("Notepad", "xyz"), None);
         assert!(score("Şarkı listesi", "sarki").is_some());
+        // spaces in the query still find a name written as one word
+        let spaced = score_with("OneNote", "one note", true).unwrap();
+        assert!(spaced < initials);
+        assert!(score("OneNote", "one note").is_some());
+        assert!(score_with("Windows PowerShell", "power shell", true).is_some());
+        assert!(score("Notepad", "note pad").is_some());
+        // the match must start at a word of the name
+        assert_eq!(score("PhoneNotes", "one note"), None);
     }
 
     #[test]
@@ -1853,6 +1893,17 @@ mod tests {
     fn web_search_urls() {
         assert_eq!(web_url(WebSearch::Google, "rust gpui"), "https://www.google.com/search?q=rust+gpui");
         assert_eq!(web_url(WebSearch::DuckDuckGo, "ç&="), "https://duckduckgo.com/?q=%C3%A7%26%3D");
+        assert_eq!(web_url(WebSearch::Brave, "rust gpui ç"), "https://search.brave.com/search?q=rust+gpui+%C3%A7");
+    }
+
+    #[test]
+    fn brave_is_kept_in_the_settings_file_by_its_name() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct File {
+            web_search: WebSearch,
+        }
+        assert_eq!(toml::to_string(&File { web_search: WebSearch::Brave }).unwrap().trim(), "web_search = \"brave\"");
+        assert_eq!(toml::from_str::<File>("web_search = \"brave\"").unwrap().web_search, WebSearch::Brave);
     }
 }
 
